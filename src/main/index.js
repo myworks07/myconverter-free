@@ -2,6 +2,7 @@ import { app, shell, BrowserWindow, ipcMain, dialog } from 'electron'
 import { join } from 'path'
 import { startConversion, cancelConversion, getHardwareAcceleration } from './ffmpeg'
 import { imagesToPdf, compressPdf } from './pdfUtils'
+import { startBatch, cancelBatch, getBatchStatus, cancelAllBatches } from './jobManager'
 
 function createWindow() {
     const mainWindow = new BrowserWindow({
@@ -47,6 +48,10 @@ app.whenReady().then(() => {
     app.on('activate', function () {
         if (BrowserWindow.getAllWindows().length === 0) createWindow()
     })
+})
+
+app.on('before-quit', () => {
+    cancelAllBatches()
 })
 
 app.on('window-all-closed', () => {
@@ -138,5 +143,23 @@ function setupIpc() {
         })
         if (canceled) return null
         return filePath
+    })
+
+    // Batch Job Management (New Unified API)
+    ipcMain.handle('job:startBatch', async (_, job) => {
+        try {
+            const result = await startBatch(job)
+            return result
+        } catch (error) {
+            return { success: false, error: error.message, batchId: null }
+        }
+    })
+
+    ipcMain.handle('job:cancelBatch', (_, batchId) => {
+        return cancelBatch(batchId)
+    })
+
+    ipcMain.handle('job:getStatus', (_, batchId) => {
+        return getBatchStatus(batchId)
     })
 }

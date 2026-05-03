@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect } from 'react'
 import { ProcessingBar } from '../components/ProcessingBar'
 import { AdBanner } from '../components/AdBanner'
 
@@ -16,16 +16,14 @@ export function VideoView() {
     const [progress, setProgress] = useState(0)
     const [progressStats, setProgressStats] = useState({ elapsed: '00:00:00', remaining: '--:--:--' })
     const [currentFileIndex, setCurrentFileIndex] = useState(0)
-
-    // Use Ref for instant stop signal access in loop
-    const stopSignalRef = useRef(false)
+    const [currentBatchId, setCurrentBatchId] = useState(null)
 
     const handleAddFiles = async () => {
-        const filePaths = await window.electron.ipcRenderer.invoke('dialog:openFile')
+        const filePaths = await window.electron.dialog.openFile()
         if (filePaths && filePaths.length > 0) {
             const newFiles = filePaths.map(path => ({
                 path,
-                name: path.split('\\').pop(),
+                name: path.split(/[\\/]/).pop(),
                 status: 'pending'
             }))
             setFiles(prev => [...prev, ...newFiles])
@@ -33,20 +31,18 @@ export function VideoView() {
     }
 
     const handleSelectOutputFolder = async () => {
-        const path = await window.electron.ipcRenderer.invoke('dialog:openDirectory')
+        const path = await window.electron.dialog.openDirectory()
         if (path) {
             setSettings(p => ({ ...p, outputDir: path }))
         }
     }
 
     const handleStop = async () => {
-        stopSignalRef.current = true
-        setProcessing(false)
-        setShowProgress(false) // Close popup immediately
-        // Attempt to cancel current conversion
-        if (files[currentFileIndex - 1]) {
-            await window.electron.ipcRenderer.invoke('conversion:cancel', files[currentFileIndex - 1].path)
+        if (currentBatchId) {
+            await window.electron.job.cancelBatch(currentBatchId)
         }
+        setProcessing(false)
+        setShowProgress(false)
     }
 
     const handleCloseProgress = () => {
@@ -54,6 +50,7 @@ export function VideoView() {
         setProgress(0)
         setProgressStats({ elapsed: '00:00:00', remaining: '--:--:--' })
         setCurrentFileIndex(0)
+        setCurrentBatchId(null)
     }
 
     const handleStart = async () => {
@@ -64,80 +61,132 @@ export function VideoView() {
         setProgress(0)
         setProgressStats({ elapsed: '00:00:00', remaining: '--:--:--' })
         setCurrentFileIndex(1)
-        stopSignalRef.current = false
 
-        for (let i = 0; i < files.length; i++) {
-            if (stopSignalRef.current) break
+        const items = files
+            .filter(f => f.status !== 'done')
+            .map(f => ({
+                id: f.path,
+                path: f.path,
+                name: f.name
+            }))
 
-            const file = files[i]
-            if (file.status === 'done') continue
+        if (items.length === 0) {
+            setProcessing(false)
+            return
+        }
 
-            setCurrentFileIndex(i + 1)
-            setFiles(prev => prev.map(f => f.path === file.path ? { ...f, status: 'processing' } : f))
+        setFiles(prev => prev.map(f => 
+            items.some(item => item.path === f.path) 
+                ? { ...f, status: 'processing' } 
+                : f
+        ))
 
-            // Artificial delay for smoothness perception
-            await new Promise(r => setTimeout(r, 500))
-
-            if (stopSignalRef.current) {
-                setFiles(prev => prev.map(f => f.path === file.path ? { ...f, status: 'pending' } : f))
-                break
-            }
-
-            // Determine Output Dir
-            const effectiveOutputDir = settings.outputDir === 'Same as Input'
-                ? file.path.split('\\').slice(0, -1).join('\\')
-                : settings.outputDir
-
-            const result = await window.electron.ipcRenderer.invoke('conversion:start', {
-                id: file.path,
-                filePath: file.path,
-                fileName: file.name,
-                ...settings,
-                outputDir: effectiveOutputDir, // Ensure this overwrites settings.outputDir
+        try {
+            const result = await window.electron.job.startBatch({
+                items,
+                settings: { ...settings }
             })
 
-            if (stopSignalRef.current) {
-                // Likely failed or was cancelled
-                setFiles(prev => prev.map(f => f.path === file.path ? { ...f, status: 'pending' } : f))
-                break
-            }
-
             if (result.success) {
-                setFiles(prev => prev.map(f => f.path === file.path ? { ...f, status: 'done' } : f))
-            } else {
-                setFiles(prev => prev.map(f => f.path === file.path ? { ...f, status: 'error' } : f))
+                if (result.status === 'cancelled') {
+                    setFiles(prev => prev.map(f => 
+                        f.status === 'processing' ? { ...f, status: 'pending' } : f
+                    ))
+                }
             }
+        } catch (error) {
+            console.error('Batch conversion error:', error)
         }
+
         setProcessing(false)
-        if (!stopSignalRef.current) {
+        if (!currentBatchId || showProgress) {
             setProgress(100)
         }
     }
 
     useEffect(() => {
-        const remove = window.electron.ipcRenderer.on('conversion:update', (_, data) => {
+        const unsubscribers = []
+
+        const batchUpdateKey = window.electron.events.onBatchUpdate((data) => {
+            setCurrentBatchId(data.batchId)
+            setCurrentFileIndex(data.currentIndex + 1)
+            setProgress(data.progress * 100)
+
+            if (data.currentItem) {
+                setFiles(prev => prev.map(f => {
+                    if (f.path === data.currentItem.path) {
+                        const statusMap = {
+                            'pending': 'pending',
+                            'processing': 'processing',
+                            'done': 'done',
+                            'error': 'error',
+                            'cancelled': 'pending'
+                        }
+                        return { ...f, status: statusMap[data.currentItem.status] || f.status }
+                    }
+                    return f
+                }))
+            }
+
+            if (data.status === 'completed' || data.status === 'cancelled') {
+                setFiles(prev => prev.map(f => {
+                    if (f.status === 'processing') {
+                        return { ...f, status: data.status === 'completed' ? 'done' : 'pending' }
+                    }
+                    return f
+                }))
+            }
+        })
+        unsubscribers.push(() => window.electron.events.removeListener(batchUpdateKey))
+
+        const itemUpdateKey = window.electron.events.onItemUpdate((data) => {
+            setFiles(prev => prev.map(f => {
+                if (f.path === data.itemPath) {
+                    const statusMap = {
+                        'pending': 'pending',
+                        'processing': 'processing',
+                        'done': 'done',
+                        'error': 'error',
+                        'cancelled': 'pending'
+                    }
+                    return { ...f, status: statusMap[data.status] || f.status }
+                }
+                return f
+            }))
+        })
+        unsubscribers.push(() => window.electron.events.removeListener(itemUpdateKey))
+
+        const conversionUpdateKey = window.electron.events.onConversionUpdate((data) => {
             if (data.status === 'progress') {
                 setProgress(data.percent * 100)
                 if (data.elapsed) setProgressStats(p => ({ ...p, elapsed: data.elapsed }))
                 if (data.remaining) setProgressStats(p => ({ ...p, remaining: data.remaining }))
             }
         })
-        return () => remove()
+        unsubscribers.push(() => window.electron.events.removeListener(conversionUpdateKey))
+
+        const batchCancelledKey = window.electron.events.onBatchCancelled((data) => {
+            setProcessing(false)
+            setFiles(prev => prev.map(f => 
+                f.status === 'processing' ? { ...f, status: 'pending' } : f
+            ))
+        })
+        unsubscribers.push(() => window.electron.events.removeListener(batchCancelledKey))
+
+        return () => {
+            unsubscribers.forEach(unsub => unsub())
+        }
     }, [])
 
-    // Drag and Drop (Simple implementation for now)
     const handleDrop = (e) => {
         e.preventDefault()
         e.stopPropagation()
-        // In a real app we'd parse e.dataTransfer.files
-        // For now relying on button
     }
 
     return (
         <div className="p-4 flex flex-col max-w-7xl mx-auto" onDrop={handleDrop} onDragOver={e => e.preventDefault()}>
             <h2 className="text-3xl font-bold mb-4 text-cyan-400">Video Converter</h2>
 
-            {/* Drag & Drop Area */}
             <div
                 onClick={handleAddFiles}
                 className="w-full h-32 bg-surface rounded-2xl border-2 border-dashed border-white/10 hover:border-cyan-500/50 hover:bg-white/5 transition-all cursor-pointer flex flex-col items-center justify-center group mb-4"
@@ -149,11 +198,8 @@ export function VideoView() {
                 <p className="text-gray-500 text-sm">or click to browse locally</p>
             </div>
 
-            {/* Harmonized Settings Bar */}
             <div className="bg-surface border border-white/5 rounded-xl p-4 mb-1 space-y-4 shadow-lg shadow-black/20">
-                {/* Row 1: Format, Codec, Resolution */}
                 <div className="flex flex-wrap items-center gap-4">
-                    {/* Format */}
                     <div className="flex flex-col space-y-2 min-w-[120px] flex-1">
                         <label className="text-xs text-gray-400 font-bold uppercase tracking-wider ml-1">Format</label>
                         <div className="relative group">
@@ -176,7 +222,6 @@ export function VideoView() {
                         </div>
                     </div>
 
-                    {/* Codec */}
                     <div className="flex flex-col space-y-2 min-w-[120px] flex-1">
                         <label className="text-xs text-gray-400 font-bold uppercase tracking-wider ml-1">Codec</label>
                         <div className="relative group">
@@ -197,7 +242,6 @@ export function VideoView() {
                         </div>
                     </div>
 
-                    {/* Resolution */}
                     <div className="flex flex-col space-y-2 min-w-[120px] flex-1">
                         <label className="text-xs text-gray-400 font-bold uppercase tracking-wider ml-1">Resolution</label>
                         <div className="relative group">
@@ -220,8 +264,7 @@ export function VideoView() {
                     </div>
                 </div>
 
-                {/* Row 2: Output Path & Fast Mode */}
-                <div className="flex flex-wrap items-center gap-4">
+                <div className="flex flex-wrap items-end gap-4">
                     <div className="flex flex-col space-y-2 flex-[3] min-w-[200px]">
                         <label className="text-xs text-gray-400 font-bold uppercase tracking-wider ml-1">Output Path</label>
                         <div
@@ -244,7 +287,6 @@ export function VideoView() {
                     </div>
                 </div>
 
-                {/* Row 3: Convert Button (Full Width) */}
                 <button
                     onClick={handleStart}
                     disabled={processing || files.length === 0}
@@ -264,7 +306,6 @@ export function VideoView() {
                 </button>
             </div>
 
-            {/* Banner Ad - Horizontal */}
             <div className="w-full flex justify-center mb-4">
                 <AdBanner
                     adKey="321461afbf5428035e0b859677a0a974"
@@ -273,7 +314,6 @@ export function VideoView() {
                 />
             </div>
 
-            {/* File List */}
             <div className="flex-1 space-y-4 pb-20">
                 {files.length === 0 && (
                     <div className="py-12 flex flex-col items-center justify-center text-gray-600 space-y-4">
@@ -300,7 +340,6 @@ export function VideoView() {
                 ))}
             </div>
 
-            {/* Processing Bar */}
             {
                 showProgress && (
                     <ProcessingBar
